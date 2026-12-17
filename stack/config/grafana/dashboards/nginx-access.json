@@ -1,0 +1,120 @@
+{
+  "uid": "nginx-access",
+  "title": "Nginx access logs",
+  "tags": [
+    "nginx",
+    "mysql"
+  ],
+  "schemaVersion": 39,
+  "version": 1,
+  "timezone": "utc",
+  "time": {
+    "from": "now-30m",
+    "to": "now"
+  },
+  "refresh": "30s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Requests per minute by application host",
+      "type": "timeseries",
+      "datasource": {
+        "type": "mysql",
+        "uid": "nginx-mysql"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 24,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 45
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "time_series",
+          "rawSql": "SELECT $__timeGroupAlias(logged_at, '1m', 0),\n       COUNT(*) AS requests, vhost AS metric\nFROM access_log\nWHERE $__timeFilter(logged_at)\n  AND vhost IN ('first.tst', 'second.tst')\nGROUP BY 1, vhost\nORDER BY 1, vhost"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Latest 100 access log entries",
+      "type": "table",
+      "datasource": {
+        "type": "mysql",
+        "uid": "nginx-mysql"
+      },
+      "description": "Most recent records across all hosts, independent of the dashboard time range.",
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 24,
+        "h": 16
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "filterable": true
+          }
+        },
+        "overrides": [
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "request_time"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "upstream_time"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "s"
+              }
+            ]
+          }
+        ]
+      },
+      "options": {
+        "showHeader": true
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "editorMode": "code",
+          "rawQuery": true,
+          "format": "table",
+          "rawSql": "SELECT `timestamp`, vhost, request, status, request_time, upstream_time,\n       remote_addr, remote_user, time_local, body_bytes_sent,\n       http_referer, http_user_agent, geoip_country_code\nFROM access_log\nORDER BY logged_at DESC, id DESC\nLIMIT 100"
+        }
+      ]
+    }
+  ]
+}

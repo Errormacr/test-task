@@ -35,10 +35,10 @@ ansible-playbook -i ansible/inventory.ini ansible/deploy.yml
 
 ## Проверка
 
-Для сквозной проверки запустите скрипт из этого репозитория на ВМ, передав адрес, на котором слушает Nginx. Скрипт отправляет по HTTP запросы с заголовками `Host`, поэтому запись в `hosts` ему не нужна.
+Ansible копирует скрипт проверки на ВМ. Запустите его там из любого каталога, заменив `192.0.2.10` адресом интерфейса, на котором слушает Nginx. Скрипт отправляет HTTP-запросы с заголовками `Host`, поэтому запись в `hosts` ему не нужна.
 
 ```bash
-sudo python3 scripts/smoke.py 192.0.2.10
+sudo python3 /opt/devops-demo/scripts/smoke.py 192.0.2.10
 ```
 
 Скрипт проверяет ответы обоих PHP-бэкендов, метрики четырёх экспортёров, подключение Grafana к Prometheus и доставку двух свежих запросов через Fluentd в MySQL. Он выполняет запросы обеих панелей дашборда логов и проверяет наличие записей с временем бэкенда и рядов по двум хостам. Workflow `.github/workflows/smoke.yml` выполняет развёртывание и эту проверку на Ubuntu 24.04.
@@ -58,5 +58,20 @@ sudo docker compose logs --tail=100 fluentd mysql
 - Nginx пишет JSON access log и error log в `/srv/nginx/logs`. PHP-FPM пишет журналы каждого бэкенда в `/srv/php/{first,second}/logs`. MySQL пишет журнал ошибок в `/srv/mysql/logs`.
 - Fluentd читает `access.log`, сохраняет позицию и буфер в именованном томе и пишет в `nginx_logs.access_log`. Уникальный `request_id` защищает от дубликатов при повторной отправке. `vhost` служит измерением для графика, `logged_at` хранит время события в UTC. Запросы без бэкенда имеют `upstream_time = NULL`.
 - Grafana автоматически подключает Prometheus и MySQL. Отдельный дашборд логов показывает последние 100 записей и поминутное количество запросов по двум виртуальным хостам.
+
+## Хранение журналов
+
+На ВМ `logrotate.timer` ежедневно проверяет журналы Nginx, обоих PHP-FPM и MySQL по правилам `/etc/logrotate.d/devops-demo`. Для каждого непустого файла сохраняются до 7 архивов. Сжатие начинается со следующей ротации. Nginx и PHP-FPM переоткрывают файлы по сигналу `USR1`, MySQL выполняет `FLUSH ERROR LOGS`.
+
+Ansible создаёт событие MySQL `nginx_logs.expire_access_log` и при повторном развёртывании с существующим томом. Каждую минуту оно удаляет до 10 000 самых старых записей старше 30 дней по UTC. Состояние можно проверить на ВМ.
+
+```bash
+systemctl list-timers logrotate.timer
+sudo logrotate --debug /etc/logrotate.d/devops-demo
+cd /opt/devops-demo
+sudo docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "SHOW EVENTS FROM nginx_logs"'
+```
+
+## Ограничения стенда
 
 Стенд рассчитан на изолированную ВМ. PHP 7.2 требуется по условию и завершил жизненный цикл. HTTP используется для локальной проверки. Встроенный GeoIP-модуль Nginx использует архивный формат `GeoIP.dat`. Для частного IP код страны обычно отсутствует, а точность для публичных IP ограничена давностью базы. [Модуль GeoIP](https://nginx.org/en/docs/http/ngx_http_geoip_module.html) · [Пакет базы](https://packages.debian.org/trixie/all/geoip-database/download) · [Установка Docker Engine](https://docs.docker.com/engine/install/ubuntu/)

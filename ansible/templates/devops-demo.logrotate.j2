@@ -1,0 +1,21 @@
+{% for service, directory in [('nginx', 'nginx'), ('php-first', 'php/first'), ('php-second', 'php/second'), ('mysql', 'mysql')] %}
+/srv/{{ directory }}/logs/*.log {
+    daily
+    rotate 7
+    missingok
+    notifempty
+    compress
+    delaycompress
+    nocreate
+    sharedscripts
+    postrotate
+        cd {{ stack_root | quote }} || exit 1
+{% if service == 'mysql' %}
+        /usr/bin/docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -e "FLUSH ERROR LOGS"' </dev/null
+{% else %}
+        /usr/bin/docker compose kill -s USR1 {{ service }}
+{% endif %}
+    endscript
+}
+
+{% endfor %}

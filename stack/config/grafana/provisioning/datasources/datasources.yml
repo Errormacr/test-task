@@ -1,0 +1,30 @@
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 15s
+
+  - name: Nginx access logs
+    uid: nginx-mysql
+    type: mysql
+    access: proxy
+    url: mysql:3306
+    user: grafana
+    editable: false
+    jsonData:
+      database: nginx_logs
+      timezone: "+00:00"
+      timeInterval: 1m
+      maxOpenConns: 5
+      maxIdleConns: 2
+      maxIdleConnsAuto: false
+      connMaxLifetime: 14400
+    secureJsonData:
+      password: $GRAFANA_MYSQL_PASSWORD

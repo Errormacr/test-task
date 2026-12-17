@@ -1,0 +1,30 @@
+name: Deploy and smoke test
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ansible
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ansible"
+          "$RUNNER_TEMP/ansible/bin/pip" install 'ansible-core>=2.19,<2.21'
+          echo "$RUNNER_TEMP/ansible/bin" >> "$GITHUB_PATH"
+      - name: Deploy on the runner
+        run: |
+          ansible-galaxy collection install -r ansible/requirements.yml
+          ansible-playbook -i 'demo,' -c local ansible/deploy.yml \
+            -e ansible_host=127.0.0.1 -e stack_bind_ip=127.0.0.1
+      - name: Verify the stack through Nginx
+        run: sudo python3 /opt/devops-demo/scripts/smoke.py 127.0.0.1
+      - name: Display container status on failure
+        if: failure()
+        run: |
+          if sudo test -f /opt/devops-demo/.env; then
+            sudo docker ps -a --filter label=com.docker.compose.project=devops-demo
+          fi

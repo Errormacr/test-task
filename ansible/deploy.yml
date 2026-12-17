@@ -1,0 +1,210 @@
+---
+- name: Deploy the DevOps demo on Ubuntu 24.04
+  hosts: demo
+  become: true
+  vars:
+    stack_root: /opt/devops-demo
+    stack_bind_ip: "{{ ansible_facts.default_ipv4.address }}"
+    stack_source: "{{ playbook_dir }}/../stack"
+    secret_names:
+      - MYSQL_ROOT_PASSWORD
+      - FLUENTD_MYSQL_PASSWORD
+      - GRAFANA_MYSQL_PASSWORD
+      - MYSQL_EXPORTER_PASSWORD
+      - GRAFANA_ADMIN_PASSWORD
+  tasks:
+    - name: Check target distribution
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+
+    - name: Install host prerequisites
+      ansible.builtin.apt:
+        name: [ca-certificates, openssl, logrotate]
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create APT keyring directory
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Install Docker signing key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Configure Docker APT repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu noble stable"
+        filename: docker
+
+    - name: Install Docker Engine and Compose
+      ansible.builtin.apt:
+        name: [docker-ce, docker-ce-cli, containerd.io, docker-buildx-plugin, docker-compose-plugin]
+
+    - name: Enable and start Docker
+      ansible.builtin.systemd_service:
+        name: docker
+        enabled: true
+        state: started
+
+    - name: Create project and bind mount directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - "{{ stack_root }}"
+        - "{{ stack_root }}/scripts"
+        - /srv/nginx/conf
+        - /srv/nginx/logs
+        - /srv/php/conf
+        - /srv/php/first/logs
+        - /srv/php/second/logs
+        - /srv/www/html
+        - /srv/mysql/conf
+        - /srv/fluentd/conf
+        - /srv/prometheus/conf
+        - /srv/grafana/conf
+        - /srv/mysqld-exporter/conf
+
+    - name: Create MySQL error log directory
+      ansible.builtin.file:
+        path: /srv/mysql/logs
+        state: directory
+        owner: "999"
+        group: "999"
+        mode: "0750"
+
+    - name: Install project files and host configurations
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0644"
+        directory_mode: "0755"
+      loop:
+        - {src: "{{ stack_source }}/compose.yaml", dest: "{{ stack_root }}/compose.yaml"}
+        - {src: "{{ playbook_dir }}/../scripts/smoke.py", dest: "{{ stack_root }}/scripts/smoke.py"}
+        - {src: "{{ stack_source }}/images/", dest: "{{ stack_root }}/images/"}
+        - {src: "{{ stack_source }}/config/nginx/", dest: /srv/nginx/conf/}
+        - {src: "{{ stack_source }}/config/php/", dest: /srv/php/conf/}
+        - {src: "{{ stack_source }}/www/", dest: /srv/www/html/}
+        - {src: "{{ stack_source }}/config/mysql/", dest: /srv/mysql/conf/}
+        - {src: "{{ stack_source }}/config/fluentd/", dest: /srv/fluentd/conf/}
+        - {src: "{{ stack_source }}/config/prometheus/", dest: /srv/prometheus/conf/}
+        - {src: "{{ stack_source }}/config/grafana/", dest: /srv/grafana/conf/}
+
+    - name: Generate secrets once on the target VM
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          umask 077
+          secrets=$(mktemp .secrets.XXXXXXXX)
+          trap 'rm -f -- "$secrets"' EXIT
+          for name in {{ secret_names | join(' ') }}; do
+            password=$(openssl rand -hex 32)
+            printf '%s=%s\n' "$name" "$password" >> "$secrets"
+          done
+          mv -- "$secrets" .env
+        chdir: "{{ stack_root }}"
+        creates: "{{ stack_root }}/.env"
+        executable: /bin/bash
+      no_log: true
+
+    - name: Install MySQL Exporter client configuration
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          umask 077
+          config=$(mktemp /srv/mysqld-exporter/conf/.my.cnf.XXXXXXXX)
+          trap 'rm -f -- "$config"' EXIT
+          password=$(sed -n 's/^MYSQL_EXPORTER_PASSWORD=//p' .env)
+          test -n "$password"
+          printf '[client]\nhost=mysql\nport=3306\nuser=mysqld_exporter\npassword=%s\n' "$password" > "$config"
+          chown root:65534 "$config"
+          chmod 0640 "$config"
+          target=/srv/mysqld-exporter/conf/my.cnf
+          if ! cmp -s "$config" "$target" || [ "$(stat -c '%u:%g:%a' "$target")" != "0:65534:640" ]; then
+            mv "$config" "$target"
+            printf 'updated\n'
+          fi
+        chdir: "{{ stack_root }}"
+        executable: /bin/bash
+      register: exporter_config
+      changed_when: exporter_config.stdout == 'updated'
+      no_log: true
+
+    - name: Calculate the deployed configuration revision
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          find {{ stack_root | quote }}/images /srv/{nginx,php,mysql,fluentd,prometheus,grafana}/conf /srv/www/html \
+            -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1
+        executable: /bin/bash
+      register: stack_revision
+      changed_when: false
+
+    - name: Save Compose parameters for operations on the VM
+      ansible.builtin.lineinfile:
+        path: "{{ stack_root }}/.env"
+        regexp: "^{{ item.key }}="
+        line: "{{ item.key }}={{ item.value }}"
+        mode: "0600"
+      loop:
+        - {key: STACK_BIND_IP, value: "{{ stack_bind_ip }}"}
+        - {key: STACK_REVISION, value: "{{ stack_revision.stdout }}"}
+      diff: false
+
+    - name: Start the stack and wait for Compose health checks
+      community.docker.docker_compose_v2:
+        project_src: "{{ stack_root }}"
+        state: present
+        build: always
+        wait: true
+        wait_timeout: 180
+
+    - name: Schedule expiry of Nginx records on new and existing MySQL volumes
+      ansible.builtin.command:
+        chdir: "{{ stack_root }}"
+        argv:
+          - docker
+          - compose
+          - exec
+          - -T
+          - mysql
+          - sh
+          - -c
+          - 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -N -B nginx_logs'
+        stdin: |
+          SELECT @@GLOBAL.event_scheduler;
+          SELECT COUNT(*) FROM information_schema.events
+          WHERE event_schema = 'nginx_logs' AND event_name = 'expire_access_log';
+          CREATE EVENT IF NOT EXISTS expire_access_log
+            ON SCHEDULE EVERY 1 MINUTE
+            DO DELETE FROM access_log
+              WHERE logged_at < UTC_TIMESTAMP() - INTERVAL 30 DAY
+              ORDER BY logged_at, id LIMIT 10000;
+      register: expiry
+      failed_when: expiry.rc != 0 or expiry.stdout_lines[0] != 'ON'
+      changed_when: expiry.stdout_lines | last == '0'
+
+    - name: Configure daily rotation of host logs
+      ansible.builtin.template:
+        src: devops-demo.logrotate.j2
+        dest: /etc/logrotate.d/devops-demo
+        mode: "0644"
+        validate: /usr/sbin/logrotate --debug %s
+
+    - name: Enable the daily logrotate timer
+      ansible.builtin.systemd_service:
+        name: logrotate.timer
+        enabled: true
+        state: started

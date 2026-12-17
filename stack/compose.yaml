@@ -1,0 +1,182 @@
+name: devops-demo
+
+x-service: &service
+  restart: unless-stopped
+  labels:
+    demo.config-revision: "${STACK_REVISION:?Run the Ansible playbook}"
+
+x-php: &php
+  <<: *service
+  image: devops-demo/php-fpm:7.2.34
+  cap_drop: [ALL]
+  cap_add: [SETGID, SETUID, KILL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  nginx:
+    <<: *service
+    build: ./images/nginx
+    ports:
+      - "${STACK_BIND_IP:-127.0.0.1}:80:80"
+    volumes:
+      - /srv/nginx/conf:/etc/nginx:ro
+      - /srv/nginx/logs:/var/log/nginx
+    depends_on: [php-first, php-second, grafana, prometheus]
+    networks:
+      stack: {ipv4_address: 172.30.90.10}
+
+  php-first:
+    <<: *php
+    build: ./images/php
+    pull_policy: never
+    environment:
+      DEMO_VHOST: first.tst
+    volumes:
+      - /srv/php/conf:/usr/local/etc/php:ro
+      - /srv/php/first/logs:/var/log/php
+      - /srv/www/html:/var/www/html:ro
+    networks:
+      stack: {ipv4_address: 172.30.90.11}
+
+  php-second:
+    <<: *php
+    pull_policy: never
+    depends_on: [php-first]
+    environment:
+      DEMO_VHOST: second.tst
+    volumes:
+      - /srv/php/conf:/usr/local/etc/php:ro
+      - /srv/php/second/logs:/var/log/php
+      - /srv/www/html:/var/www/html:ro
+    networks:
+      stack: {ipv4_address: 172.30.90.12}
+
+  mysql:
+    <<: *service
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: "${MYSQL_ROOT_PASSWORD:?}"
+      MYSQL_ROOT_HOST: "127.0.0.1"
+      FLUENTD_MYSQL_PASSWORD: "${FLUENTD_MYSQL_PASSWORD:?}"
+      GRAFANA_MYSQL_PASSWORD: "${GRAFANA_MYSQL_PASSWORD:?}"
+      MYSQL_EXPORTER_PASSWORD: "${MYSQL_EXPORTER_PASSWORD:?}"
+      TZ: UTC
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - /srv/mysql/conf/init:/docker-entrypoint-initdb.d:ro
+      - /srv/mysql/conf/server:/etc/mysql/conf.d:ro
+      - /srv/mysql/logs:/var/log/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=\"$$MYSQL_ROOT_PASSWORD\" mysql --protocol=tcp -h127.0.0.1 -uroot -e 'SELECT 1 FROM nginx_logs.access_log LIMIT 1'"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    networks:
+      stack: {ipv4_address: 172.30.90.13}
+
+  fluentd:
+    <<: *service
+    build: ./images/fluentd
+    environment:
+      FLUENTD_MYSQL_PASSWORD: "${FLUENTD_MYSQL_PASSWORD:?}"
+    depends_on:
+      mysql: {condition: service_healthy}
+    volumes:
+      - /srv/fluentd/conf:/fluentd/etc:ro
+      - /srv/nginx/logs:/var/log/nginx:ro
+      - fluentd-state:/fluentd/state
+    networks:
+      stack: {ipv4_address: 172.30.90.14}
+
+  node-exporter:
+    <<: *service
+    image: prom/node-exporter:v1.9.1
+    pid: host
+    command:
+      - --path.rootfs=/host
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+    volumes:
+      - /:/host:ro
+    networks:
+      stack: {ipv4_address: 172.30.90.15}
+
+  nginx-exporter:
+    <<: *service
+    image: nginx/nginx-prometheus-exporter:1.4.2
+    command: [--nginx.scrape-uri=http://nginx:8080/stub_status]
+    depends_on: [nginx]
+    networks:
+      stack: {ipv4_address: 172.30.90.16}
+
+  mysqld-exporter:
+    <<: *service
+    image: prom/mysqld-exporter:v0.17.2
+    command: [--config.my-cnf=/etc/exporter/my.cnf]
+    volumes:
+      - /srv/mysqld-exporter/conf:/etc/exporter:ro
+    depends_on:
+      mysql: {condition: service_healthy}
+    networks:
+      stack: {ipv4_address: 172.30.90.17}
+
+  cadvisor:
+    <<: *service
+    image: ghcr.io/google/cadvisor:0.56.2
+    cgroup: host
+    privileged: true
+    devices:
+      - /dev/kmsg:/dev/kmsg
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker:/var/lib/docker:ro
+    networks:
+      stack: {ipv4_address: 172.30.90.18}
+
+  prometheus:
+    <<: *service
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --web.external-url=http://prometheus.tst/
+    volumes:
+      - /srv/prometheus/conf:/etc/prometheus:ro
+      - prometheus-data:/prometheus
+    networks:
+      stack: {ipv4_address: 172.30.90.19}
+
+  grafana:
+    <<: *service
+    image: grafana/grafana:12.1.1
+    environment:
+      GF_SERVER_ROOT_URL: http://grafana.tst/
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:?}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GRAFANA_MYSQL_PASSWORD: "${GRAFANA_MYSQL_PASSWORD:?}"
+    volumes:
+      - /srv/grafana/conf/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
+      - /srv/grafana/conf/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - /srv/grafana/conf/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      mysql: {condition: service_healthy}
+    networks:
+      stack: {ipv4_address: 172.30.90.20}
+
+networks:
+  stack:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.90.0/24
+
+volumes:
+  mysql-data:
+  fluentd-state:
+  prometheus-data:
+  grafana-data:
